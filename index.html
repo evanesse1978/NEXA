@@ -1398,7 +1398,7 @@ html:not(.theme-light) .fixed.inset-0 input[type="date"], html:not(.theme-light)
                                 <i class="fa-solid fa-arrows-rotate"></i> Genera
                             </button>
                             <div class="text-[10px] text-slate-500 max-w-xs leading-tight ml-2 border-l border-slate-700 pl-3 py-1">
-                                Seleziona il mese target (es. Gen 2027). Il sistema cercherà le polizze scadute nello stesso mese e creerà i rinnovi con importo zero.
+                                Seleziona il mese target (es. Gen 2027). Il sistema cercherà le polizze con ricorrenza annuale in quel mese e creerà i rinnovi con importo zero.
                             </div>
                         </div>
 
@@ -4432,86 +4432,48 @@ function editTitle(pid, tid){
                 return alert("Mese e anno selezionati non validi.");
             }
 
-            const policiesToRenew = (policies || []).filter(p => {
-                if (p.status !== 'ATTIVA' || !p.expiry) return false;
-                const parts = String(p.expiry).slice(0, 10).split('-').map(Number);
-                return parts.length === 3 && parts[0] === targetYear && parts[1] === targetMonth;
-            });
-
-            if (policiesToRenew.length === 0) {
-                return alert(`Nessuna polizza attiva in scadenza nel periodo ${monthText}/${targetYear}.`);
-            }
-
+            // La ricorrenza annuale si ricava dalla data di effetto: il campo "scadenza" può essere rimasto indietro.
             const planned = [];
             const skipped = [];
             const dateOnly = value => String(value || '').slice(0, 10);
             const localNoon = value => new Date(dateOnly(value) + 'T12:00:00');
-            const addYear = value => {
-                const d = localNoon(value);
-                if (Number.isNaN(d.getTime())) return null;
-                d.setFullYear(d.getFullYear() + 1);
-                return toISODateLocal(d);
+            const isDate = value => !Number.isNaN(localNoon(value).getTime());
+            // Aggiunge mesi senza sforare a fine mese (es. 31/08 + 6 mesi = 28/02).
+            const addMonthsSafe = (year, month, day, add) => {
+                const lastDay = new Date(year, month - 1 + add + 1, 0).getDate();
+                return toISODateLocal(new Date(year, month - 1 + add, Math.min(day, lastDay), 12));
             };
 
-            policiesToRenew.forEach(oldP => {
+            (policies || []).forEach(oldP => {
+                const status = String(oldP.status || 'ATTIVA').toUpperCase();
+                if (status !== 'ATTIVA' && status !== 'RICHIESTA SOSPENSIONE') return;
                 const rawCount = Number(oldP.split);
-                const count = (rawCount === 1 || rawCount === 0 || !Number.isFinite(rawCount)) ? 1 : Math.max(1, Math.min(12, Math.trunc(rawCount)));
+                const count = [2, 3, 4, 6, 12].includes(rawCount) ? rawCount : 1;
+                const expiryInTarget = isDate(oldP.expiry) && localNoon(oldP.expiry).getFullYear() === targetYear && localNoon(oldP.expiry).getMonth() + 1 === targetMonth;
+                const useExpiry = !isDate(oldP.effect) || (isDate(oldP.expiry) && (oldP.suspensionEnd || (count === 1 && expiryInTarget)));
+                const anchorText = useExpiry ? oldP.expiry : oldP.effect;
+                if (!isDate(anchorText)) {
+                    skipped.push({ policy: oldP, reason: 'date di effetto e scadenza mancanti' });
+                    return;
+                }
+                const anchor = localNoon(anchorText);
+                if (anchor.getMonth() + 1 !== targetMonth) return;
+                // Il primo anno è già coperto dai titoli creati con la polizza.
+                if (!useExpiry && anchor.getFullYear() >= targetYear) return;
+
                 const existingTitles = Array.isArray(oldP.titles) ? oldP.titles : [];
-                const sortedTitles = existingTitles
-                    .filter(t => t && t.dueDate && !Number.isNaN(localNoon(t.dueDate).getTime()))
-                    .slice()
-                    .sort((a, b) => localNoon(a.dueDate) - localNoon(b.dueDate));
-                let dates = [];
-
-                // Preferisce le date dell'ultimo ciclo già presente, mantenendo il giorno di scadenza.
-                const lastCycle = sortedTitles.slice(-count);
-                if (lastCycle.length === count) {
-                    dates = lastCycle.map(t => addYear(t.dueDate));
+                const existingMonths = new Set(existingTitles.filter(t => t && t.dueDate).map(t => dateOnly(t.dueDate).slice(0, 7)));
+                const dates = [];
+                for (let i = 0; i < count; i++) {
+                    dates.push(addMonthsSafe(targetYear, targetMonth, anchor.getDate(), i * (12 / count)));
                 }
-
-                // Se non esiste un ciclo completo, usa la scadenza della polizza come base.
-                if (dates.length !== count || dates.some(d => !d)) {
-                    const base = localNoon(oldP.expiry);
-                    if (Number.isNaN(base.getTime())) {
-                        skipped.push({ policy: oldP, reason: 'data di scadenza non valida' });
-                        return;
-                    }
-                    dates = [];
-                    for (let i = 0; i < count; i++) {
-                        const d = new Date(base);
-                        if (rawCount === 2) d.setMonth(base.getMonth() + i * 6);
-                        else if (rawCount === 3) d.setMonth(base.getMonth() + i * 4);
-                        else if (rawCount === 4) d.setMonth(base.getMonth() + i * 3);
-                        else if (rawCount === 12) d.setMonth(base.getMonth() + i);
-                        dates.push(toISODateLocal(d));
-                    }
-                }
-
-                const uniqueDates = [...new Set(dates)];
-                if (uniqueDates.length !== count) {
-                    skipped.push({ policy: oldP, reason: 'le date calcolate non sono univoche' });
+                const missing = dates.filter(d => !existingMonths.has(d.slice(0, 7)));
+                if (missing.length === 0) {
+                    skipped.push({ policy: oldP, reason: 'rinnovo già presente' });
                     return;
                 }
 
-                const existingByDate = new Map();
-                existingTitles.forEach(t => {
-                    const key = dateOnly(t.dueDate);
-                    if (key) existingByDate.set(key, (existingByDate.get(key) || []).concat(t));
-                });
-                const renewalDatesAlreadyPresent = dates.filter(d =>
-                    (existingByDate.get(d) || []).some(t => t.isRenewal === true)
-                );
-                if (renewalDatesAlreadyPresent.length > 0) {
-                    skipped.push({ policy: oldP, reason: renewalDatesAlreadyPresent.length === count ? 'rinnovo già presente' : 'rinnovo parziale già presente' });
-                    return;
-                }
-                const anyDateCollision = dates.find(d => (existingByDate.get(d) || []).length > 0);
-                if (anyDateCollision) {
-                    skipped.push({ policy: oldP, reason: `esiste già un titolo con data ${anyDateCollision}` });
-                    return;
-                }
-
-                const newTitles = dates.map((dueDate, i) => ({
+                const newTitles = missing.map((dueDate, i) => ({
                     id: Date.now() + Math.floor(Math.random() * 1000000) + i,
                     n: 0,
                     dueDate,
@@ -4522,7 +4484,8 @@ function editTitle(pid, tid){
                     isRenewal: true,
                     renewalSourcePolicyId: oldP.id
                 }));
-                planned.push({ policy: oldP, newTitles });
+                const nextExpiry = addMonthsSafe(targetYear, targetMonth, anchor.getDate(), 12);
+                planned.push({ policy: oldP, newTitles, nextExpiry });
             });
 
             if (planned.length === 0) {
@@ -4544,7 +4507,7 @@ function editTitle(pid, tid){
             if (!confirmed) return;
 
             let created = 0;
-            planned.forEach(({ policy, newTitles }) => {
+            planned.forEach(({ policy, newTitles, nextExpiry }) => {
                 // Ricontrollo immediato prima di scrivere, per evitare doppioni anche dopo l'anteprima.
                 const currentTitles = Array.isArray(policy.titles) ? policy.titles : [];
                 if (newTitles.some(nt => currentTitles.some(t => dateOnly(t.dueDate) === nt.dueDate))) {
@@ -4555,7 +4518,7 @@ function editTitle(pid, tid){
                 policy.titles.forEach((t, idx) => {
                     if (/^\d+$/.test(String(t.n)) || t.n === 0 || t.n === undefined) t.n = idx + 1;
                 });
-                policy.expiry = newTitles[newTitles.length - 1].dueDate;
+                if (dateOnly(policy.expiry) < nextExpiry) policy.expiry = nextExpiry;
                 if (typeof fbSaveSingleDoc === 'function') fbSaveSingleDoc('policies', policy);
                 created++;
             });
